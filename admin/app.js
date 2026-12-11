@@ -1,0 +1,332 @@
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
+import {
+  getAuth, GoogleAuthProvider, signInWithPopup, onAuthStateChanged, signOut
+} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
+import {
+  getFirestore, collection, doc, getDoc, getDocs, addDoc, updateDoc, deleteDoc,
+  query, where, orderBy, writeBatch, serverTimestamp, getCountFromServer, onSnapshot
+} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+import { CFG } from "./config.js";
+
+const app = initializeApp(CFG.firebase);
+const auth = getAuth(app);
+const db = getFirestore(app);
+
+/* ---------- helpers ---------- */
+const $ = (s, r = document) => r.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fmt = ts => (ts && ts.toDate ? ts.toDate().toLocaleString() : "—");
+const show = name => document.querySelectorAll("[data-screen]").forEach(s => (s.hidden = s.dataset.screen !== name));
+let toastT;
+function toast(msg, err = false) {
+  const t = $("#toast");
+  t.textContent = msg; t.className = err ? "err" : ""; t.hidden = false;
+  clearTimeout(toastT); toastT = setTimeout(() => (t.hidden = true), 3500);
+}
+const fail = e => { console.error(e); toast(e.message || String(e), true); };
+
+let cats = [];
+let notices = [];
+let unsubAcks = null;
+
+/* ---------- auth ---------- */
+$("#loginBtn").onclick = () => signInWithPopup(auth, new GoogleAuthProvider()).catch(fail);
+
+onAuthStateChanged(auth, async user => {
+  if (!user) return show("login");
+  const snap = await getDoc(doc(db, "admins", user.uid)).catch(() => null);
+  if (!snap || !snap.exists()) {
+    $("#deniedUid").textContent = user.uid;
+    return show("denied");
+  }
+  $("#who").textContent = user.email;
+  show("app");
+  go("dashboard");
+});
+
+document.addEventListener("click", e => {
+  const tab = e.target.closest("[data-tab]");
+  if (tab) return go(tab.dataset.tab);
+  const b = e.target.closest("[data-act]");
+  if (!b) return;
+  const { act, id } = b.dataset;
+  const run = {
+    logout: () => signOut(auth),
+    "video-new": () => videoForm(),
+    "video-edit": () => videoForm(id),
+    "video-del": () => delDoc("videos", id, "Delete this video?", viewVideos),
+    "video-pub": () => togglePub(id, b.dataset.val === "1"),
+    "cat-new": () => catForm(),
+    "cat-edit": () => catForm(id),
+    "cat-del": () => delDoc("categories", id, "Delete this category?", viewCategories),
+    "notice-new": () => noticeForm(),
+    "notice-edit": () => noticeForm(id),
+    "notice-toggle": () => toggleNotice(id, b.dataset.val === "1"),
+    "notice-del": () => delNotice(id),
+    "notice-acks": () => showAcks(id)
+  }[act];
+  if (run) Promise.resolve(run()).catch(fail);
+});
+
+function go(tab) {
+  unsubAcks?.(); unsubAcks = null;
+  document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
+  ({ dashboard: viewDashboard, videos: viewVideos, categories: viewCategories, notices: viewNotices }[tab])().catch(fail);
+}
+
+function openForm(title, html, onSubmit) {
+  const d = $("#dlg");
+  d.innerHTML = `<form id="f"><h3>${esc(title)}</h3>${html}
+    <div class="row end"><button type="button" class="ghost" id="cancel">Cancel</button><button class="primary">Save</button></div></form>`;
+  $("#cancel", d).onclick = () => d.close();
+  $("#f", d).onsubmit = async e => {
+    e.preventDefault();
+    const btn = $(".primary", d); btn.disabled = true;
+    try { await onSubmit(new FormData(e.target)); d.close(); toast("Saved"); }
+    catch (err) { fail(err); }
+    btn.disabled = false;
+  };
+  d.showModal();
+  return d;
+}
+async function delDoc(col, id, msg, refresh) {
+  if (!confirm(msg)) return;
+  await deleteDoc(doc(db, col, id)); toast("Deleted"); refresh();
+}
+
+/* ---------- dashboard ---------- */
+async function viewDashboard() {
+  const c = q => getCountFromServer(q).then(s => s.data().count);
+  const V = collection(db, "videos");
+  const [tv, tc, tu, pv, tr] = await Promise.all([
+    c(V), c(collection(db, "categories")), c(collection(db, "users")),
+    c(query(V, where("isPublished", "==", true))),
+    c(query(V, where("isTrending", "==", true)))
+  ]);
+  const items = [["Total Videos", tv], ["Total Categories", tc], ["Total Users", tu], ["Published Videos", pv], ["Trending Videos", tr]];
+  $("#view").innerHTML = `<div class="stats">${items.map(([k, v]) => `<div class="stat"><b>${v}</b><span>${k}</span></div>`).join("")}</div>`;
+}
+
+/* ---------- categories ---------- */
+async function loadCats() {
+  const s = await getDocs(collection(db, "categories"));
+  cats = s.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => (a.sortOrder || 0) - (b.sortOrder || 0));
+}
+async function viewCategories() {
+  await loadCats();
+  $("#view").innerHTML = `<div class="bar"><h2>Categories</h2><button class="primary" data-act="cat-new">+ New Category</button></div>
+  <div class="tablewrap"><table><tr><th>Order</th><th>Name</th><th>Subcategories</th><th></th></tr>
+  ${cats.map(c => `<tr><td>${esc(c.sortOrder ?? 0)}</td><td>${esc(c.name)}</td>
+    <td>${(c.subcategories || []).map(s => `<span class="tag">${esc(s)}</span>`).join(" ")}</td>
+    <td class="actions"><button class="sm" data-act="cat-edit" data-id="${esc(c.id)}">Edit</button>
+    <button class="sm danger" data-act="cat-del" data-id="${esc(c.id)}">Delete</button></td></tr>`).join("") || `<tr><td colspan="4" class="muted">No categories</td></tr>`}
+  </table></div>`;
+}
+function catForm(id) {
+  const c = cats.find(x => x.id === id) || {};
+  openForm(id ? "Edit Category" : "New Category", `
+    <label>Name</label><input name="name" required value="${esc(c.name)}">
+    <label>Subcategories (comma separated — add / rename / remove here)</label>
+    <textarea name="subs" rows="3">${esc((c.subcategories || []).join(", "))}</textarea>
+    <div class="row"><div><label>Thumbnail URL (optional)</label><input name="thumbnail" value="${esc(c.thumbnail)}"></div>
+    <div><label>Sort order</label><input name="sortOrder" type="number" value="${esc(c.sortOrder ?? 0)}"></div></div>`,
+    async f => {
+      const data = {
+        name: f.get("name").trim(),
+        subcategories: [...new Set(f.get("subs").split(",").map(s => s.trim()).filter(Boolean))],
+        thumbnail: f.get("thumbnail").trim(),
+        sortOrder: Number(f.get("sortOrder")) || 0,
+        updatedAt: serverTimestamp()
+      };
+      if (id) await updateDoc(doc(db, "categories", id), data);
+      else await addDoc(collection(db, "categories"), { ...data, createdAt: serverTimestamp() });
+      viewCategories();
+    });
+}
+
+/* ---------- videos ---------- */
+async function viewVideos() {
+  await loadCats();
+  const s = await getDocs(collection(db, "videos"));
+  const vids = s.docs.map(d => ({ id: d.id, ...d.data() }))
+    .sort((a, b) => (b.rating || 0) - (a.rating || 0) || (a.sortOrder || 0) - (b.sortOrder || 0));
+  $("#view").innerHTML = `<div class="bar"><h2>Videos (${vids.length})</h2><button class="primary" data-act="video-new">+ Add Video</button></div>
+  <div class="tablewrap"><table><tr><th></th><th>Title</th><th>Category</th><th>★</th><th>Status</th><th></th></tr>
+  ${vids.map(v => `<tr><td><img class="thumb" src="${esc(v.thumbnailUrl)}" alt="" referrerpolicy="no-referrer"></td>
+    <td>${esc(v.title)}<br><span class="muted">${esc(v.duration)}</span></td>
+    <td>${esc(v.category)} • ${esc(v.subcategory)}</td><td>${esc(v.rating)}</td>
+    <td><span class="tag ${v.isPublished ? "on" : "off"}">${v.isPublished ? "Published" : "Hidden"}</span>
+        ${v.isTrending ? '<span class="tag on">Trending</span>' : ""}</td>
+    <td class="actions"><button class="sm" data-act="video-edit" data-id="${esc(v.id)}">Edit</button>
+    <button class="sm" data-act="video-pub" data-id="${esc(v.id)}" data-val="${v.isPublished ? 0 : 1}">${v.isPublished ? "Unpublish" : "Publish"}</button>
+    <button class="sm danger" data-act="video-del" data-id="${esc(v.id)}">Delete</button></td></tr>`).join("") || `<tr><td colspan="6" class="muted">No videos</td></tr>`}
+  </table></div>`;
+  window.__vids = vids;
+}
+const togglePub = async (id, val) => { await updateDoc(doc(db, "videos", id), { isPublished: val, updatedAt: serverTimestamp() }); viewVideos(); };
+
+async function cloudUpload(file, type, onProgress) {
+  if (!CFG.cloudinaryCloudName || !CFG.cloudinaryUploadPreset) throw new Error("Cloudinary cloud name / unsigned upload preset সেট করা নেই");
+  // API Secret ব্যবহার হয় না — unsigned preset
+  return new Promise((resolve, reject) => {
+    const fd = new FormData();
+    fd.append("file", file); fd.append("upload_preset", CFG.cloudinaryUploadPreset);
+    const x = new XMLHttpRequest();
+    x.open("POST", `https://api.cloudinary.com/v1_1/${CFG.cloudinaryCloudName}/${type}/upload`);
+    x.upload.onprogress = e => e.lengthComputable && onProgress(Math.round((e.loaded / e.total) * 100));
+    x.onload = () => { const j = JSON.parse(x.responseText || "{}"); x.status < 300 ? resolve(j) : reject(new Error(j.error?.message || "Upload failed")); };
+    x.onerror = () => reject(new Error("Network error"));
+    x.send(fd);
+  });
+}
+const mmss = s => `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, "0")}`;
+const autoThumb = url => url.replace("/video/upload/", "/video/upload/so_3,w_700,h_424,c_fill/").replace(/\.[a-z0-9]+$/i, ".jpg");
+
+function videoForm(id) {
+  const v = (window.__vids || []).find(x => x.id === id) || { rating: 3, isPublished: true, sortOrder: 0 };
+  const catOpts = sel => cats.map(c => `<option ${c.name === sel ? "selected" : ""}>${esc(c.name)}</option>`).join("");
+  const subOpts = (cat, sel) => ((cats.find(c => c.name === cat) || {}).subcategories || []).map(s => `<option ${s === sel ? "selected" : ""}>${esc(s)}</option>`).join("");
+  const firstCat = v.category || cats[0]?.name || "";
+  const d = openForm(id ? "Edit Video" : "Add Video", `
+    <label>Title</label><input name="title" required value="${esc(v.title)}">
+    <label>Description</label><textarea name="description" rows="3">${esc(v.description)}</textarea>
+    <label>Video URL (Cloudinary) — paste করুন অথবা upload করুন</label>
+    <input name="videoUrl" required value="${esc(v.videoUrl)}">
+    <div class="up"><input type="file" id="vfile" accept="video/*"><span class="progress" id="vprog"></span></div>
+    <label>Thumbnail URL</label><input name="thumbnailUrl" required value="${esc(v.thumbnailUrl)}">
+    <div class="up"><input type="file" id="tfile" accept="image/*"><span class="progress" id="tprog"></span></div>
+    <div class="row"><div><label>Duration</label><input name="duration" placeholder="4:23" value="${esc(v.duration)}"></div>
+      <div><label>Star rating</label><select name="rating">${[3, 2, 1].map(n => `<option value="${n}" ${n === v.rating ? "selected" : ""}>${n} Star</option>`).join("")}</select></div>
+      <div><label>Sort order</label><input name="sortOrder" type="number" value="${esc(v.sortOrder ?? 0)}"></div></div>
+    <div class="row"><div><label>Main category</label><select name="category" id="catSel" required>${catOpts(firstCat)}</select></div>
+      <div><label>Subcategory</label><select name="subcategory" id="subSel">${subOpts(firstCat, v.subcategory)}</select></div></div>
+    <label><input type="checkbox" name="isTrending" ${v.isTrending ? "checked" : ""}>Trending</label>
+    <label><input type="checkbox" name="isPublished" ${v.isPublished ? "checked" : ""}>Published</label>`,
+    async f => {
+      const data = {
+        title: f.get("title").trim(), description: f.get("description").trim(),
+        videoUrl: f.get("videoUrl").trim(), thumbnailUrl: f.get("thumbnailUrl").trim(),
+        duration: f.get("duration").trim(), rating: Number(f.get("rating")),
+        category: f.get("category"), subcategory: f.get("subcategory") || "",
+        isTrending: f.get("isTrending") === "on", isPublished: f.get("isPublished") === "on",
+        sortOrder: Number(f.get("sortOrder")) || 0, updatedAt: serverTimestamp()
+      };
+      if (id) await updateDoc(doc(db, "videos", id), data);
+      else await addDoc(collection(db, "videos"), { ...data, createdAt: serverTimestamp() });
+      viewVideos();
+    });
+  $("#catSel", d).onchange = e => ($("#subSel", d).innerHTML = subOpts(e.target.value, ""));
+  $("#vfile", d).onchange = async e => {
+    const file = e.target.files[0]; if (!file) return;
+    try {
+      const r = await cloudUpload(file, "video", p => ($("#vprog", d).textContent = p + "%"));
+      $("[name=videoUrl]", d).value = r.secure_url;
+      if (!$("[name=thumbnailUrl]", d).value) $("[name=thumbnailUrl]", d).value = autoThumb(r.secure_url);
+      if (r.duration) $("[name=duration]", d).value = mmss(r.duration);
+      $("#vprog", d).textContent = "Uploaded ✓";
+    } catch (err) { fail(err); }
+  };
+  $("#tfile", d).onchange = async e => {
+    const file = e.target.files[0]; if (!file) return;
+    try {
+      const r = await cloudUpload(file, "image", p => ($("#tprog", d).textContent = p + "%"));
+      $("[name=thumbnailUrl]", d).value = r.secure_url; $("#tprog", d).textContent = "Uploaded ✓";
+    } catch (err) { fail(err); }
+  };
+}
+
+/* ---------- notices ---------- */
+async function viewNotices() {
+  const s = await getDocs(collection(db, "notices"));
+  notices = s.docs.map(d => ({ id: d.id, ...d.data() }))
+    .sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
+  $("#view").innerHTML = `<div class="bar"><h2>Notices</h2><button class="primary" data-act="notice-new">+ New Notice</button></div>
+  <div class="tablewrap"><table><tr><th>Title / Message</th><th>Status</th><th>Created</th><th></th></tr>
+  ${notices.map(n => `<tr><td><b>${esc(n.title)}</b><br><span class="muted">${esc(n.message)}</span></td>
+    <td><span class="tag ${n.isActive ? "on" : "off"}">${n.isActive ? "Active" : "Disabled"}</span></td>
+    <td class="muted">${esc(fmt(n.createdAt))}</td>
+    <td class="actions"><button class="sm" data-act="notice-acks" data-id="${esc(n.id)}">Who pressed OK</button>
+    <button class="sm" data-act="notice-edit" data-id="${esc(n.id)}">Edit</button>
+    <button class="sm" data-act="notice-toggle" data-id="${esc(n.id)}" data-val="${n.isActive ? 0 : 1}">${n.isActive ? "Disable" : "Publish again"}</button>
+    <button class="sm danger" data-act="notice-del" data-id="${esc(n.id)}">Delete</button></td></tr>`).join("") || `<tr><td colspan="4" class="muted">No notices</td></tr>`}
+  </table></div><div id="acks" class="panel"></div>`;
+}
+
+// একই সময়ে শুধু একটি Notice active থাকে
+async function deactivateAll(batch) {
+  const s = await getDocs(query(collection(db, "notices"), where("isActive", "==", true)));
+  s.forEach(d => batch.update(d.ref, { isActive: false }));
+}
+// নতুন doc = নতুন ID → সব user কে আবার দেখানো হবে
+async function publishNew(title, message) {
+  const batch = writeBatch(db);
+  await deactivateAll(batch);
+  batch.set(doc(collection(db, "notices")), {
+    title, message, isActive: true, createdAt: serverTimestamp(), publishedAt: serverTimestamp(), updatedAt: serverTimestamp()
+  });
+  await batch.commit();
+}
+function noticeForm(id) {
+  const n = notices.find(x => x.id === id) || { title: "Notice" };
+  const d = openForm(id ? "Edit Notice" : "New Notice", `
+    <label>Title</label><input name="title" required value="${esc(n.title)}">
+    <label>Message</label><textarea name="message" rows="5" required>${esc(n.message)}</textarea>
+    <p class="muted" style="font-size:13px">• <b>Save</b> = শুধু লেখা পরিবর্তন (যারা আগে OK চেপেছে তাদের আবার দেখাবে না)।<br>
+    • <b>Publish as new</b> = নতুন Notice হিসেবে প্রকাশ; সব user কে আবার দেখাবে।</p>`,
+    async f => {
+      const title = f.get("title").trim(), message = f.get("message").trim();
+      if (id) await updateDoc(doc(db, "notices", id), { title, message, updatedAt: serverTimestamp() });
+      else await addDoc(collection(db, "notices"), { title, message, isActive: false, createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
+      viewNotices();
+    });
+  const pub = document.createElement("button");
+  pub.type = "button"; pub.className = "primary"; pub.textContent = "Publish as new";
+  pub.onclick = async () => {
+    const f = $("#f", d);
+    if (!f.reportValidity()) return;
+    try { await publishNew(f.elements["title"].value.trim(), f.elements["message"].value.trim()); d.close(); toast("Published"); viewNotices(); }
+    catch (err) { fail(err); }
+  };
+  $(".row.end", d).prepend(pub);
+}
+async function toggleNotice(id, on) {
+  if (on) {
+    // আবার Publish = নতুন ID দিয়ে copy, যাতে সবাই আবার দেখে
+    const n = notices.find(x => x.id === id);
+    await publishNew(n.title, n.message);
+  } else {
+    await updateDoc(doc(db, "notices", id), { isActive: false, updatedAt: serverTimestamp() });
+  }
+  viewNotices();
+}
+async function delNotice(id) {
+  if (!confirm("Delete this notice and all its OK records?")) return;
+  const acks = await getDocs(collection(db, "notices", id, "acks"));
+  const batch = writeBatch(db);
+  acks.forEach(a => batch.delete(a.ref));
+  batch.delete(doc(db, "notices", id));
+  await batch.commit();
+  toast("Deleted"); viewNotices();
+}
+
+/* Notice এ কে কে OK চেপেছে (live) + কে এখনো চাপেনি */
+async function showAcks(id) {
+  unsubAcks?.();
+  const n = notices.find(x => x.id === id);
+  const users = (await getDocs(collection(db, "users"))).docs.map(d => ({ uid: d.id, ...d.data() }));
+  const panel = $("#acks");
+  unsubAcks = onSnapshot(query(collection(db, "notices", id, "acks"), orderBy("ackedAt", "desc")), snap => {
+    const acks = snap.docs.map(d => ({ uid: d.id, ...d.data() }));
+    const done = new Set(acks.map(a => a.uid));
+    const pending = users.filter(u => !done.has(u.uid));
+    const person = u => `<td>${u.photoUrl ? `<img class="ava" src="${esc(u.photoUrl)}" alt="" referrerpolicy="no-referrer">` : ""}${esc(u.name || "—")}</td><td>${esc(u.email)}</td>`;
+    panel.innerHTML = `<h2>“${esc(n.title)}” — acknowledgements</h2>
+      <div class="counts"><span class="tag on">OK pressed: ${acks.length}</span><span class="tag off">Not yet: ${pending.length}</span><span class="tag">Total users: ${users.length}</span></div>
+      <div class="tablewrap"><table><tr><th>Name</th><th>Email</th><th>Pressed OK at</th></tr>
+      ${acks.map(a => `<tr>${person(a)}<td>${esc(fmt(a.ackedAt))}</td></tr>`).join("") || `<tr><td colspan="3" class="muted">কেউ এখনো OK চাপেনি</td></tr>`}</table></div>
+      <h3 style="margin-top:20px" class="muted">এখনো OK চাপেনি</h3>
+      <div class="tablewrap"><table><tr><th>Name</th><th>Email</th></tr>
+      ${pending.map(u => `<tr>${person(u)}</tr>`).join("") || `<tr><td colspan="2" class="muted">সবাই OK চেপেছে ✓</td></tr>`}</table></div>`;
+    panel.scrollIntoView({ behavior: "smooth" });
+  }, fail);
+}

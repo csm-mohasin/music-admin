@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CSM Music Library – Admin</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <section data-screen="boot" class="center"><p>Loading…</p></section>
+
+  <section data-screen="login" class="center" hidden>
+    <div class="card narrow">
+      <h1>CSM <span class="red">Music</span> Library</h1>
+      <p class="muted">Admin Panel</p>
+      <button class="primary" id="loginBtn">Sign in with Google</button>
+    </div>
+  </section>
+
+  <section data-screen="denied" class="center" hidden>
+    <div class="card narrow">
+      <h2>Access denied</h2>
+      <p class="muted">এই account Admin নয়। Firestore এ <code>admins</code> collection এ নিচের UID দিয়ে একটি document তৈরি করুন:</p>
+      <code id="deniedUid" class="block"></code>
+      <button class="ghost" data-act="logout">Sign out</button>
+    </div>
+  </section>
+
+  <section data-screen="app" hidden>
+    <header class="top">
+      <h1>CSM <span class="red">Music</span> Admin</h1>
+      <nav id="nav">
+        <button data-tab="dashboard">Dashboard</button>
+        <button data-tab="videos">Videos</button>
+        <button data-tab="categories">Categories</button>
+        <button data-tab="notices">Notices</button>
+      </nav>
+      <div class="who"><span id="who" class="muted"></span> <button class="ghost" data-act="logout">Sign out</button></div>
+    </header>
+    <main id="view"></main>
+  </section>
+
+  <dialog id="dlg"></dialog>
+  <div id="toast" hidden></div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
