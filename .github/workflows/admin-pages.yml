@@ -1,0 +1,47 @@
+name: Deploy Admin Panel
+
+# এই workflow শুধু PUBLIC admin repo তে চলে (Private repo তে free Pages হয় না)
+on:
+  push:
+    branches: [main]
+    paths: ['admin/**', 'tools/**', '.github/workflows/admin-pages.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.d.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Generate admin/config.js
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
+          CLOUDINARY_UPLOAD_PRESET: ${{ secrets.CLOUDINARY_UPLOAD_PRESET }}
+        run: |
+          test -f tools/firebase-setup.mjs || { echo "::error::tools/firebase-setup.mjs আপলোড করা হয়নি"; exit 1; }
+          DOMAIN="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]').github.io"
+          node tools/firebase-setup.mjs web --out admin/config.js --domain "$DOMAIN"
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: admin
+      - id: d
+        uses: actions/deploy-pages@v4
