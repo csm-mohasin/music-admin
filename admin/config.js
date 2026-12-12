@@ -8,5 +8,7 @@ export const CFG = {
     appId: "YOUR_APP_ID"
   },
   cloudinaryCloudName: "",
-  cloudinaryUploadPreset: ""
+  cloudinaryUploadPreset: "",
+  // push-notify-worker/ ডিপ্লয় করার পর তার URL — GitHub Secret NOTIFY_WORKER_URL থেকে deploy-এর সময় বসে
+  notifyWorkerUrl: ""
 };

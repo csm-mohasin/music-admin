@@ -63,7 +63,8 @@ document.addEventListener("click", e => {
     "notice-edit": () => noticeForm(id),
     "notice-toggle": () => toggleNotice(id, b.dataset.val === "1"),
     "notice-del": () => delNotice(id),
-    "notice-acks": () => showAcks(id)
+    "notice-acks": () => showAcks(id),
+    "notif-del": () => delDoc("notification_log", id, "Delete this sent notification record?", viewNotify)
   }[act];
   if (run) Promise.resolve(run()).catch(fail);
 });
@@ -71,7 +72,7 @@ document.addEventListener("click", e => {
 function go(tab) {
   unsubAcks?.(); unsubAcks = null;
   document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
-  ({ dashboard: viewDashboard, videos: viewVideos, categories: viewCategories, notices: viewNotices }[tab])().catch(fail);
+  ({ dashboard: viewDashboard, videos: viewVideos, categories: viewCategories, notices: viewNotices, notify: viewNotify }[tab])().catch(fail);
 }
 
 function openForm(title, html, onSubmit) {
@@ -163,7 +164,42 @@ async function viewVideos() {
   </table></div>`;
   window.__vids = vids;
 }
-const togglePub = async (id, val) => { await updateDoc(doc(db, "videos", id), { isPublished: val, updatedAt: serverTimestamp() }); viewVideos(); };
+const togglePub = async (id, val) => {
+  await updateDoc(doc(db, "videos", id), { isPublished: val, updatedAt: serverTimestamp() });
+  if (val) {
+    const v = (window.__vids || []).find(x => x.id === id);
+    if (v) await notifyNewVideo(v.title);
+  }
+  viewVideos();
+};
+
+/**
+ * push-notify-worker (Cloudflare Worker) কে কল করে real FCM push পাঠায় — app বন্ধ থাকলেও পৌঁছায়।
+ * target: "all" অথবা নির্দিষ্ট user-এর uid। সফল হলে শুধু history-র জন্য notification_log-এ একটা রেকর্ড রাখে।
+ */
+async function sendPush(target, title, body, auto = false) {
+  if (!CFG.notifyWorkerUrl) {
+    throw new Error("notifyWorkerUrl config.js তে সেট নেই — push-notify-worker/README.md অনুযায়ী Worker deploy করে GitHub Secret NOTIFY_WORKER_URL বসান");
+  }
+  const idToken = await auth.currentUser.getIdToken();
+  const r = await fetch(CFG.notifyWorkerUrl, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ idToken, target, title, body })
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || j.error) throw new Error(j.error || "Notification পাঠানো যায়নি");
+  await addDoc(collection(db, "notification_log"), {
+    title, body, target, auto, createdAt: serverTimestamp(), createdBy: auth.currentUser.uid
+  }).catch(() => {});
+}
+
+/** নতুন ভিডিও publish হলে "all"-কে অটো push notification */
+async function notifyNewVideo(title) {
+  try {
+    await sendPush("all", "নতুন ভিডিও যোগ হয়েছে 🎬", title, true);
+  } catch (e) { console.error("auto-notify failed", e); }
+}
 
 async function cloudUpload(file, type, onProgress) {
   if (!CFG.cloudinaryCloudName || !CFG.cloudinaryUploadPreset) throw new Error("Cloudinary cloud name / unsigned upload preset সেট করা নেই");
@@ -211,8 +247,12 @@ function videoForm(id) {
         isTrending: f.get("isTrending") === "on", isPublished: f.get("isPublished") === "on",
         sortOrder: Number(f.get("sortOrder")) || 0, updatedAt: serverTimestamp()
       };
-      if (id) await updateDoc(doc(db, "videos", id), data);
-      else await addDoc(collection(db, "videos"), { ...data, createdAt: serverTimestamp() });
+      if (id) {
+        await updateDoc(doc(db, "videos", id), data);
+      } else {
+        await addDoc(collection(db, "videos"), { ...data, createdAt: serverTimestamp() });
+        if (data.isPublished) await notifyNewVideo(data.title);
+      }
       viewVideos();
     });
   $("#catSel", d).onchange = e => ($("#subSel", d).innerHTML = subOpts(e.target.value, ""));
@@ -307,6 +347,48 @@ async function delNotice(id) {
   batch.delete(doc(db, "notices", id));
   await batch.commit();
   toast("Deleted"); viewNotices();
+}
+
+/* ---------- Notify (push notification — all users / নির্দিষ্ট user) ---------- */
+async function viewNotify() {
+  const users = (await getDocs(collection(db, "users"))).docs.map(d => ({ uid: d.id, ...d.data() }))
+    .sort((a, b) => (a.name || a.email || "").localeCompare(b.name || b.email || ""));
+  const recent = (await getDocs(query(collection(db, "notification_log"), orderBy("createdAt", "desc"))))
+    .docs.slice(0, 30).map(d => ({ id: d.id, ...d.data() }));
+  const nameOf = uid => { const u = users.find(x => x.uid === uid); return u ? (u.name || u.email || uid) : uid; };
+
+  $("#view").innerHTML = `
+    <div class="bar"><h2>Send Notification</h2></div>
+    <div class="card" style="max-width:560px">
+      <form id="notifyForm">
+        <label>Title</label><input name="title" required maxlength="80" placeholder="যেমনঃ নতুন আপডেট!">
+        <label>Message</label><textarea name="body" rows="3" required maxlength="500"></textarea>
+        <label>Send to</label>
+        <select name="target">
+          <option value="all">সবাইকে (All users)</option>
+          ${users.map(u => `<option value="${esc(u.uid)}">${esc(u.name || u.email || u.uid)}</option>`).join("")}
+        </select>
+        <div class="row end"><button class="primary" type="submit">Send</button></div>
+      </form>
+    </div>
+    <div class="bar" style="margin-top:28px"><h2>Recently sent</h2></div>
+    <div class="tablewrap"><table><tr><th>Title / Message</th><th>Sent to</th><th>When</th><th></th></tr>
+    ${recent.map(n => `<tr><td><b>${esc(n.title)}</b><br><span class="muted">${esc(n.body)}</span>${n.auto ? ' <span class="tag">Auto</span>' : ""}</td>
+      <td>${n.target === "all" ? "All users" : esc(nameOf(n.target))}</td>
+      <td class="muted">${esc(fmt(n.createdAt))}</td>
+      <td class="actions"><button class="sm danger" data-act="notif-del" data-id="${esc(n.id)}">Delete</button></td></tr>`).join("")
+      || `<tr><td colspan="4" class="muted">No notifications sent yet</td></tr>`}
+    </table></div>`;
+
+  $("#notifyForm").onsubmit = async e => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    const btn = $("button[type=submit]", e.target); btn.disabled = true;
+    try {
+      await sendPush(f.get("target"), f.get("title").trim(), f.get("body").trim());
+      toast("Notification sent"); viewNotify();
+    } catch (err) { fail(err); btn.disabled = false; }
+  };
 }
 
 /* Notice এ কে কে OK চেপেছে (live) + কে এখনো চাপেনি */

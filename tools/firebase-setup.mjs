@@ -104,7 +104,8 @@ async function webCmd() {
   const js = `export const CFG = ${JSON.stringify({
     firebase,
     cloudinaryCloudName: process.env.CLOUDINARY_CLOUD_NAME || "",
-    cloudinaryUploadPreset: process.env.CLOUDINARY_UPLOAD_PRESET || ""
+    cloudinaryUploadPreset: process.env.CLOUDINARY_UPLOAD_PRESET || "",
+    notifyWorkerUrl: process.env.NOTIFY_WORKER_URL || ""
   }, null, 2)};\n`;
   fs.writeFileSync(out, js);
   console.log("admin config.js লেখা হয়েছে ✓");
