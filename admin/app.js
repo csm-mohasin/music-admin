@@ -3,7 +3,7 @@ import {
   getAuth, GoogleAuthProvider, signInWithPopup, onAuthStateChanged, signOut
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 import {
-  getFirestore, collection, doc, getDoc, getDocs, addDoc, updateDoc, deleteDoc,
+  getFirestore, collection, doc, getDoc, setDoc, getDocs, addDoc, updateDoc, deleteDoc,
   query, where, orderBy, writeBatch, serverTimestamp, getCountFromServer, onSnapshot
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 import { CFG } from "./config.js";
@@ -168,7 +168,7 @@ const togglePub = async (id, val) => {
   await updateDoc(doc(db, "videos", id), { isPublished: val, updatedAt: serverTimestamp() });
   if (val) {
     const v = (window.__vids || []).find(x => x.id === id);
-    if (v) await notifyNewVideo(v.title);
+    if (v) await notifyNewVideo(v);
   }
   viewVideos();
 };
@@ -177,7 +177,7 @@ const togglePub = async (id, val) => {
  * push-notify-worker (Cloudflare Worker) কে কল করে real FCM push পাঠায় — app বন্ধ থাকলেও পৌঁছায়।
  * target: "all" অথবা নির্দিষ্ট user-এর uid। সফল হলে শুধু history-র জন্য notification_log-এ একটা রেকর্ড রাখে।
  */
-async function sendPush(target, title, body, auto = false) {
+async function sendPush(target, title, body, auto = false, extra = {}) {
   if (!CFG.notifyWorkerUrl) {
     throw new Error("notifyWorkerUrl config.js তে সেট নেই — push-notify-worker/README.md অনুযায়ী Worker deploy করে GitHub Secret NOTIFY_WORKER_URL বসান");
   }
@@ -185,19 +185,42 @@ async function sendPush(target, title, body, auto = false) {
   const r = await fetch(CFG.notifyWorkerUrl, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ idToken, target, title, body })
+    body: JSON.stringify({ idToken, target, title, body, ...extra })
   });
   const j = await r.json().catch(() => ({}));
   if (!r.ok || j.error) throw new Error(j.error || "Notification পাঠানো যায়নি");
   await addDoc(collection(db, "notification_log"), {
-    title, body, target, auto, createdAt: serverTimestamp(), createdBy: auth.currentUser.uid
+    title, body, target, auto, videoId: extra.videoId || null, createdAt: serverTimestamp(), createdBy: auth.currentUser.uid
   }).catch(() => {});
 }
 
-/** নতুন ভিডিও publish হলে "all"-কে অটো push notification */
-async function notifyNewVideo(title) {
+/* ---------- Auto notification template (admin edit করতে পারে) ----------
+   placeholder: %d-song-name% = গানের নাম, %d-upload time% = আপলোডের সময় */
+const DEFAULT_TPL = {
+  title: "CSM Mohasin Alam uploaded a new Song 🎵",
+  body: "%d-song-name%\nUpload time : %d-upload time%",
+  button: "Open"
+};
+async function loadTemplate() {
   try {
-    await sendPush("all", "নতুন ভিডিও যোগ হয়েছে 🎬", title, true);
+    const s = await getDoc(doc(db, "settings", "notifyTemplate"));
+    return { ...DEFAULT_TPL, ...(s.exists() ? s.data() : {}) };
+  } catch { return { ...DEFAULT_TPL }; }
+}
+const fillTpl = (t, vars) => String(t || "")
+  .replaceAll("%d-song-name%", vars.name).replaceAll("%d-upload time%", vars.time);
+const nowText = () => new Date().toLocaleString("en-GB", {
+  timeZone: "Asia/Dhaka", day: "2-digit", month: "short", year: "numeric",
+  hour: "2-digit", minute: "2-digit", hour12: true
+});
+
+/** নতুন ভিডিও publish হলে "all"-কে অটো push (template অনুযায়ী) — Open চাপলে ঐ গানটাই খুলবে */
+async function notifyNewVideo(v) {
+  try {
+    const t = await loadTemplate();
+    const vars = { name: v.title, time: nowText() };
+    await sendPush("all", fillTpl(t.title, vars), fillTpl(t.body, vars), true,
+      { videoId: v.id, button: t.button || "Open" });
   } catch (e) { console.error("auto-notify failed", e); }
 }
 
@@ -250,8 +273,8 @@ function videoForm(id) {
       if (id) {
         await updateDoc(doc(db, "videos", id), data);
       } else {
-        await addDoc(collection(db, "videos"), { ...data, createdAt: serverTimestamp() });
-        if (data.isPublished) await notifyNewVideo(data.title);
+        const ref = await addDoc(collection(db, "videos"), { ...data, createdAt: serverTimestamp() });
+        if (data.isPublished) await notifyNewVideo({ id: ref.id, title: data.title });
       }
       viewVideos();
     });
@@ -357,8 +380,20 @@ async function viewNotify() {
     .docs.slice(0, 30).map(d => ({ id: d.id, ...d.data() }));
   const nameOf = uid => { const u = users.find(x => x.uid === uid); return u ? (u.name || u.email || uid) : uid; };
 
+  const tpl = await loadTemplate();
   $("#view").innerHTML = `
-    <div class="bar"><h2>Send Notification</h2></div>
+    <div class="bar"><h2>New Song Auto Notification</h2></div>
+    <div class="card" style="max-width:560px">
+      <p class="muted">নতুন গান Publish হলে সবাইকে এই লেখা অটো যাবে। Open চাপলে ঐ গানটা খুলবে।<br>
+      ব্যবহার করা যাবে: <code>%d-song-name%</code> (গানের নাম), <code>%d-upload time%</code> (আপলোডের সময়)</p>
+      <form id="tplForm">
+        <label>Title</label><input name="title" required maxlength="100" value="${esc(tpl.title)}">
+        <label>Message</label><textarea name="body" rows="3" required maxlength="400">${esc(tpl.body)}</textarea>
+        <label>Button text</label><input name="button" required maxlength="20" value="${esc(tpl.button)}">
+        <div class="row end"><button class="primary" type="submit">Save template</button></div>
+      </form>
+    </div>
+    <div class="bar" style="margin-top:28px"><h2>Send Notification</h2></div>
     <div class="card" style="max-width:560px">
       <form id="notifyForm">
         <label>Title</label><input name="title" required maxlength="80" placeholder="যেমনঃ নতুন আপডেট!">
@@ -379,6 +414,18 @@ async function viewNotify() {
       <td class="actions"><button class="sm danger" data-act="notif-del" data-id="${esc(n.id)}">Delete</button></td></tr>`).join("")
       || `<tr><td colspan="4" class="muted">No notifications sent yet</td></tr>`}
     </table></div>`;
+
+  $("#tplForm").onsubmit = async e => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    try {
+      await setDoc(doc(db, "settings", "notifyTemplate"), {
+        title: f.get("title").trim(), body: f.get("body").trim(), button: f.get("button").trim(),
+        updatedAt: serverTimestamp()
+      });
+      toast("Template saved");
+    } catch (err) { fail(err); }
+  };
 
   $("#notifyForm").onsubmit = async e => {
     e.preventDefault();

@@ -105,7 +105,7 @@ async function webCmd() {
     firebase,
     cloudinaryCloudName: process.env.CLOUDINARY_CLOUD_NAME || "",
     cloudinaryUploadPreset: process.env.CLOUDINARY_UPLOAD_PRESET || "",
-    notifyWorkerUrl: process.env.NOTIFY_WORKER_URL || ""
+    notifyWorkerUrl: process.env.NOTIFY_WORKER_URL || "https://csm-music-notify.csm-mohasin.workers.dev"
   }, null, 2)};\n`;
   fs.writeFileSync(out, js);
   console.log("admin config.js লেখা হয়েছে ✓");
