@@ -214,13 +214,25 @@ const nowText = () => new Date().toLocaleString("en-GB", {
   hour: "2-digit", minute: "2-digit", hour12: true
 });
 
+/** Cloudinary হলে notification এর জন্য হালকা ৮০০×৪০০ jpg বানায়; অন্য host হলে যেমন আছে তেমন */
+function notifyImage(url) {
+  if (!url || !/^https:\/\//.test(url)) return "";
+  try {
+    const u = new URL(url);
+    if (u.hostname === "res.cloudinary.com" && url.includes("/upload/") && !/\/upload\/[a-z]_/.test(url)) {
+      return url.replace("/upload/", "/upload/w_800,h_400,c_fill,g_auto,f_jpg,q_auto/").replace(/\.(mp4|mov|webm|m3u8)(\?.*)?$/i, ".jpg");
+    }
+  } catch { /* ignore */ }
+  return url;
+}
+
 /** নতুন ভিডিও publish হলে "all"-কে অটো push (template অনুযায়ী) — Open চাপলে ঐ গানটাই খুলবে */
 async function notifyNewVideo(v) {
   try {
     const t = await loadTemplate();
     const vars = { name: v.title, time: nowText() };
     await sendPush("all", fillTpl(t.title, vars), fillTpl(t.body, vars), true,
-      { videoId: v.id, button: t.button || "Open" });
+      { videoId: v.id, button: t.button || "Open", image: notifyImage(v.thumbnailUrl) });
   } catch (e) { console.error("auto-notify failed", e); }
 }
 
@@ -274,7 +286,7 @@ function videoForm(id) {
         await updateDoc(doc(db, "videos", id), data);
       } else {
         const ref = await addDoc(collection(db, "videos"), { ...data, createdAt: serverTimestamp() });
-        if (data.isPublished) await notifyNewVideo({ id: ref.id, title: data.title });
+        if (data.isPublished) await notifyNewVideo({ id: ref.id, title: data.title, thumbnailUrl: data.thumbnailUrl });
       }
       viewVideos();
     });
