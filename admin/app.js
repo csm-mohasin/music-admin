@@ -41,12 +41,12 @@ onAuthStateChanged(auth, async user => {
   }
   $("#who").textContent = user.email;
   show("app");
-  go("dashboard");
+  go(pageFromUrl(), false);
 });
 
 document.addEventListener("click", e => {
   const tab = e.target.closest("[data-tab]");
-  if (tab) return go(tab.dataset.tab);
+  if (tab) { e.preventDefault(); return go(tab.dataset.tab); }
   const b = e.target.closest("[data-act]");
   if (!b) return;
   const { act, id } = b.dataset;
@@ -69,11 +69,45 @@ document.addEventListener("click", e => {
   if (run) Promise.resolve(run()).catch(fail);
 });
 
-function go(tab) {
-  unsubAcks?.(); unsubAcks = null;
-  document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
-  ({ dashboard: viewDashboard, videos: viewVideos, categories: viewCategories, notices: viewNotices, notify: viewNotify, activity: viewActivity }[tab])().catch(fail);
+/* ---------- Router: ?dashboard  ?videos  ?categories  ?notice  ?notification  ?activity ---------- */
+const PAGES = {
+  dashboard: viewDashboard, videos: viewVideos, categories: viewCategories,
+  notice: viewNotices, notification: viewNotify, activity: viewActivity
+};
+const ALIAS = { notices: "notice", notify: "notification", notifications: "notification", home: "dashboard", category: "categories", video: "videos" };
+let runId = 0;
+const cache = {};
+
+function pageFromUrl() {
+  const q = location.search.replace(/^\?=?/, "");
+  const p = new URLSearchParams(q);
+  let t = p.get("page") || p.get("p") || q.split("&")[0].split("=")[0];
+  t = (ALIAS[t] || t || "").toLowerCase();
+  return PAGES[t] ? t : "dashboard";
 }
+
+const SKELETON = `<div class="skel"><div class="sk h"></div><div class="sk"></div><div class="sk"></div><div class="sk"></div></div>`;
+
+function go(tab, push = true) {
+  tab = ALIAS[tab] || tab;
+  if (!PAGES[tab]) tab = "dashboard";
+  unsubAcks?.(); unsubAcks = null;
+  if (push && pageFromUrl() !== tab) history.pushState(null, "", "?" + tab);
+  document.querySelectorAll("#nav [data-tab]").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
+  document.title = tab[0].toUpperCase() + tab.slice(1) + " · CSM Music Admin";
+  const view = $("#view");
+  const my = ++runId;
+  // আগে দেখা পেজ হলে সাথে সাথে দেখাও (lag নেই), পেছনে নতুন ডেটা এনে বদলে দাও
+  if (cache[tab]) { view.innerHTML = cache[tab]; view.classList.add("stale"); }
+  else { view.innerHTML = SKELETON; view.classList.add("stale"); }
+  window.scrollTo(0, 0);
+  PAGES[tab]().then(() => {
+    if (my !== runId) return;
+    view.classList.remove("stale");
+    cache[tab] = view.innerHTML;
+  }).catch(e => { if (my === runId) { view.classList.remove("stale"); fail(e); } });
+}
+window.addEventListener("popstate", () => { if (!$('[data-screen="app"]').hidden) go(pageFromUrl(), false); });
 
 function openForm(title, html, onSubmit) {
   const d = $("#dlg");
@@ -97,6 +131,7 @@ async function delDoc(col, id, msg, refresh) {
 
 /* ---------- dashboard ---------- */
 async function viewDashboard() {
+  const my = runId;
   const c = q => getCountFromServer(q).then(s => s.data().count);
   const V = collection(db, "videos");
   const [tv, tc, tu, pv, tr] = await Promise.all([
@@ -105,6 +140,7 @@ async function viewDashboard() {
     c(query(V, where("isTrending", "==", true)))
   ]);
   const items = [["Total Videos", tv], ["Total Categories", tc], ["Total Users", tu], ["Published Videos", pv], ["Trending Videos", tr]];
+  if (my !== runId) return;
   $("#view").innerHTML = `<div class="stats">${items.map(([k, v]) => `<div class="stat"><b>${v}</b><span>${k}</span></div>`).join("")}</div>`;
 }
 
@@ -114,7 +150,9 @@ async function loadCats() {
   cats = s.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => (a.sortOrder || 0) - (b.sortOrder || 0));
 }
 async function viewCategories() {
+  const my = runId;
   await loadCats();
+  if (my !== runId) return;
   $("#view").innerHTML = `<div class="bar"><h2>Categories</h2><button class="primary" data-act="cat-new">+ New Category</button></div>
   <div class="tablewrap"><table><tr><th>Order</th><th>Name</th><th>Subcategories</th><th></th></tr>
   ${cats.map(c => `<tr><td>${esc(c.sortOrder ?? 0)}</td><td>${esc(c.name)}</td>
@@ -147,10 +185,11 @@ function catForm(id) {
 
 /* ---------- videos ---------- */
 async function viewVideos() {
-  await loadCats();
-  const s = await getDocs(collection(db, "videos"));
+  const my = runId;
+  const [, s] = await Promise.all([loadCats(), getDocs(collection(db, "videos"))]);
   const vids = s.docs.map(d => ({ id: d.id, ...d.data() }))
     .sort((a, b) => (b.rating || 0) - (a.rating || 0) || (a.sortOrder || 0) - (b.sortOrder || 0));
+  if (my !== runId) return;
   $("#view").innerHTML = `<div class="bar"><h2>Videos (${vids.length})</h2><button class="primary" data-act="video-new">+ Add Video</button></div>
   <div class="tablewrap"><table><tr><th></th><th>Title</th><th>Category</th><th>★</th><th>Status</th><th></th></tr>
   ${vids.map(v => `<tr><td><img class="thumb" src="${esc(v.thumbnailUrl)}" alt="" referrerpolicy="no-referrer"></td>
@@ -312,9 +351,11 @@ function videoForm(id) {
 
 /* ---------- notices ---------- */
 async function viewNotices() {
+  const my = runId;
   const s = await getDocs(collection(db, "notices"));
   notices = s.docs.map(d => ({ id: d.id, ...d.data() }))
     .sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
+  if (my !== runId) return;
   $("#view").innerHTML = `<div class="bar"><h2>Notices</h2><button class="primary" data-act="notice-new">+ New Notice</button></div>
   <div class="tablewrap"><table><tr><th>Title / Message</th><th>Status</th><th>Created</th><th></th></tr>
   ${notices.map(n => `<tr><td><b>${esc(n.title)}</b><br><span class="muted">${esc(n.message)}</span></td>
@@ -390,6 +431,7 @@ const dur = ms => {
   return h ? `${h}h ${m}m ${x}s` : m ? `${m}m ${x}s` : `${x}s`;
 };
 async function viewActivity() {
+  const my = runId;
   const [ss, ps] = await Promise.all([
     getDocs(query(collection(db, "sessions"), orderBy("startedAt", "desc"), limit(300))),
     getDocs(query(collection(db, "play_logs"), orderBy("startedAt", "desc"), limit(300)))
@@ -398,6 +440,7 @@ async function viewActivity() {
   const plays = ps.docs.map(d => ({ id: d.id, ...d.data() }));
   const who = x => `${esc(x.name || "—")}<br><span class="muted">${esc(x.email || x.uid)}</span>`;
 
+  if (my !== runId) return;
   $("#view").innerHTML = `
     <div class="bar"><h2>Activity</h2>
       <input id="actQ" placeholder="User নাম / email / গান খুঁজুন" style="max-width:280px"></div>
@@ -428,13 +471,18 @@ async function viewActivity() {
 
 /* ---------- Notify (push notification — all users / নির্দিষ্ট user) ---------- */
 async function viewNotify() {
-  const users = (await getDocs(collection(db, "users"))).docs.map(d => ({ uid: d.id, ...d.data() }))
+  const my = runId;
+  const [us, rs, tpl] = await Promise.all([
+    getDocs(collection(db, "users")),
+    getDocs(query(collection(db, "notification_log"), orderBy("createdAt", "desc"), limit(30))),
+    loadTemplate()
+  ]);
+  const users = us.docs.map(d => ({ uid: d.id, ...d.data() }))
     .sort((a, b) => (a.name || a.email || "").localeCompare(b.name || b.email || ""));
-  const recent = (await getDocs(query(collection(db, "notification_log"), orderBy("createdAt", "desc"))))
-    .docs.slice(0, 30).map(d => ({ id: d.id, ...d.data() }));
+  const recent = rs.docs.map(d => ({ id: d.id, ...d.data() }));
   const nameOf = uid => { const u = users.find(x => x.uid === uid); return u ? (u.name || u.email || uid) : uid; };
 
-  const tpl = await loadTemplate();
+  if (my !== runId) return;
   $("#view").innerHTML = `
     <div class="bar"><h2>New Song Auto Notification</h2></div>
     <div class="card" style="max-width:560px">
