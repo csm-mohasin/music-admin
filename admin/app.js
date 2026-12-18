@@ -4,7 +4,7 @@ import {
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 import {
   getFirestore, collection, doc, getDoc, setDoc, getDocs, addDoc, updateDoc, deleteDoc,
-  query, where, orderBy, writeBatch, serverTimestamp, getCountFromServer, onSnapshot
+  query, where, orderBy, limit, writeBatch, serverTimestamp, getCountFromServer, onSnapshot
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 import { CFG } from "./config.js";
 
@@ -72,7 +72,7 @@ document.addEventListener("click", e => {
 function go(tab) {
   unsubAcks?.(); unsubAcks = null;
   document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
-  ({ dashboard: viewDashboard, videos: viewVideos, categories: viewCategories, notices: viewNotices, notify: viewNotify }[tab])().catch(fail);
+  ({ dashboard: viewDashboard, videos: viewVideos, categories: viewCategories, notices: viewNotices, notify: viewNotify, activity: viewActivity }[tab])().catch(fail);
 }
 
 function openForm(title, html, onSubmit) {
@@ -382,6 +382,48 @@ async function delNotice(id) {
   batch.delete(doc(db, "notices", id));
   await batch.commit();
   toast("Deleted"); viewNotices();
+}
+
+/* ---------- Activity (কে কোন গান শুনল / কে কখন app খুলল) ---------- */
+const dur = ms => {
+  const s = Math.round((ms || 0) / 1000), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60;
+  return h ? `${h}h ${m}m ${x}s` : m ? `${m}m ${x}s` : `${x}s`;
+};
+async function viewActivity() {
+  const [ss, ps] = await Promise.all([
+    getDocs(query(collection(db, "sessions"), orderBy("startedAt", "desc"), limit(300))),
+    getDocs(query(collection(db, "play_logs"), orderBy("startedAt", "desc"), limit(300)))
+  ]);
+  const sessions = ss.docs.map(d => ({ id: d.id, ...d.data() }));
+  const plays = ps.docs.map(d => ({ id: d.id, ...d.data() }));
+  const who = x => `${esc(x.name || "—")}<br><span class="muted">${esc(x.email || x.uid)}</span>`;
+
+  $("#view").innerHTML = `
+    <div class="bar"><h2>Activity</h2>
+      <input id="actQ" placeholder="User নাম / email / গান খুঁজুন" style="max-width:280px"></div>
+    <h3>App Sessions (কখন খুলল, কতক্ষণ ছিল)</h3>
+    <div class="card" style="overflow:auto"><table id="tSess">
+      <thead><tr><th>User</th><th>Opened</th><th>Last active</th><th>Time in app</th><th>Device</th></tr></thead>
+      <tbody></tbody></table></div>
+    <h3 style="margin-top:28px">Songs Played (কে কোন গান কখন শুনল)</h3>
+    <div class="card" style="overflow:auto"><table id="tPlay">
+      <thead><tr><th>User</th><th>Song</th><th>Started</th><th>Listened</th></tr></thead>
+      <tbody></tbody></table></div>`;
+
+  const draw = () => {
+    const q = $("#actQ").value.trim().toLowerCase();
+    const hit = (...f) => !q || f.some(v => String(v || "").toLowerCase().includes(q));
+    $("#tSess tbody").innerHTML = sessions.filter(x => hit(x.name, x.email, x.device)).map(x => `
+      <tr><td>${who(x)}</td><td>${fmt(x.startedAt)}</td><td>${fmt(x.endedAt)}</td>
+      <td>${dur(x.activeMs)}</td><td class="muted">${esc(x.device || "")}</td></tr>`).join("")
+      || `<tr><td colspan="5" class="muted">কোনো ডেটা নেই</td></tr>`;
+    $("#tPlay tbody").innerHTML = plays.filter(x => hit(x.name, x.email, x.title)).map(x => `
+      <tr><td>${who(x)}</td><td>${esc(x.title || x.videoId)}</td><td>${fmt(x.startedAt)}</td>
+      <td>${dur(x.listenedMs)}</td></tr>`).join("")
+      || `<tr><td colspan="4" class="muted">কোনো ডেটা নেই</td></tr>`;
+  };
+  $("#actQ").oninput = draw;
+  draw();
 }
 
 /* ---------- Notify (push notification — all users / নির্দিষ্ট user) ---------- */
