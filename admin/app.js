@@ -64,6 +64,7 @@ document.addEventListener("click", e => {
     "notice-toggle": () => toggleNotice(id, b.dataset.val === "1"),
     "notice-del": () => delNotice(id),
     "notice-acks": () => showAcks(id),
+    "notif-det": () => notifDetails(id),
     "notif-del": () => delDoc("notification_log", id, "Delete this sent notification record?", viewNotify)
   }[act];
   if (run) Promise.resolve(run()).catch(fail);
@@ -72,9 +73,9 @@ document.addEventListener("click", e => {
 /* ---------- Router: ?dashboard  ?videos  ?categories  ?notice  ?notification  ?activity ---------- */
 const PAGES = {
   dashboard: viewDashboard, videos: viewVideos, categories: viewCategories,
-  notice: viewNotices, notification: viewNotify, activity: viewActivity
+  notice: viewNotices, notification: viewNotify, live: viewLive, activity: viewActivity, update: viewUpdate
 };
-const ALIAS = { notices: "notice", notify: "notification", notifications: "notification", home: "dashboard", category: "categories", video: "videos" };
+const ALIAS = { online: "live", updates: "update", notices: "notice", notify: "notification", notifications: "notification", home: "dashboard", category: "categories", video: "videos" };
 let runId = 0;
 const cache = {};
 
@@ -221,14 +222,15 @@ async function sendPush(target, title, body, auto = false, extra = {}) {
     throw new Error("notifyWorkerUrl config.js তে সেট নেই — push-notify-worker/README.md অনুযায়ী Worker deploy করে GitHub Secret NOTIFY_WORKER_URL বসান");
   }
   const idToken = await auth.currentUser.getIdToken();
+  const logRef = doc(collection(db, "notification_log"));   // id আগেই — app এই id দিয়ে delivered/opened লেখে
   const r = await fetch(CFG.notifyWorkerUrl, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ idToken, target, title, body, ...extra })
+    body: JSON.stringify({ idToken, target, title, body, nid: logRef.id, ...extra })
   });
   const j = await r.json().catch(() => ({}));
   if (!r.ok || j.error) throw new Error(j.error || "Notification পাঠানো যায়নি");
-  await addDoc(collection(db, "notification_log"), {
+  await setDoc(logRef, {
     title, body, target, auto, videoId: extra.videoId || null, createdAt: serverTimestamp(), createdBy: auth.currentUser.uid
   }).catch(() => {});
 }
@@ -480,6 +482,9 @@ async function viewNotify() {
   const users = us.docs.map(d => ({ uid: d.id, ...d.data() }))
     .sort((a, b) => (a.name || a.email || "").localeCompare(b.name || b.email || ""));
   const recent = rs.docs.map(d => ({ id: d.id, ...d.data() }));
+  const evSnaps = await Promise.all(recent.map(n => getDocs(collection(db, "notification_log", n.id, "events")).catch(() => null)));
+  recent.forEach((n, i) => { n.ev = evSnaps[i] ? evSnaps[i].docs.map(d => ({ uid: d.id, ...d.data() })) : []; });
+  window.__notifs = recent;
   const nameOf = uid => { const u = users.find(x => x.uid === uid); return u ? (u.name || u.email || uid) : uid; };
 
   if (my !== runId) return;
@@ -509,12 +514,14 @@ async function viewNotify() {
       </form>
     </div>
     <div class="bar" style="margin-top:28px"><h2>Recently sent</h2></div>
-    <div class="tablewrap"><table><tr><th>Title / Message</th><th>Sent to</th><th>When</th><th></th></tr>
+    <div class="tablewrap"><table><tr><th>Title / Message</th><th>Sent to</th><th>Sent at</th><th>Delivered</th><th>Opened</th><th></th></tr>
     ${recent.map(n => `<tr><td><b>${esc(n.title)}</b><br><span class="muted">${esc(n.body)}</span>${n.auto ? ' <span class="tag">Auto</span>' : ""}</td>
       <td>${n.target === "all" ? "All users" : esc(nameOf(n.target))}</td>
       <td class="muted">${esc(fmt(n.createdAt))}</td>
-      <td class="actions"><button class="sm danger" data-act="notif-del" data-id="${esc(n.id)}">Delete</button></td></tr>`).join("")
-      || `<tr><td colspan="4" class="muted">No notifications sent yet</td></tr>`}
+      <td><span class="tag on">${n.ev.filter(e => e.deliveredAt).length}</span></td>
+      <td><span class="tag on">${n.ev.filter(e => e.openedAt).length}</span></td>
+      <td class="actions"><button class="sm" data-act="notif-det" data-id="${esc(n.id)}">Details</button> <button class="sm danger" data-act="notif-del" data-id="${esc(n.id)}">Delete</button></td></tr>`).join("")
+      || `<tr><td colspan="6" class="muted">No notifications sent yet</td></tr>`}
     </table></div>`;
 
   $("#tplForm").onsubmit = async e => {
@@ -560,4 +567,94 @@ async function showAcks(id) {
       ${pending.map(u => `<tr>${person(u)}</tr>`).join("") || `<tr><td colspan="2" class="muted">সবাই OK চেপেছে ✓</td></tr>`}</table></div>`;
     panel.scrollIntoView({ behavior: "smooth" });
   }, fail);
+}
+
+/* কোন notification কে পেল (delivered) আর কে খুলল (opened) */
+function notifDetails(id) {
+  const n = (window.__notifs || []).find(x => x.id === id);
+  if (!n) return;
+  const ev = [...n.ev].sort((a, b) => (b.deliveredAt?.seconds || 0) - (a.deliveredAt?.seconds || 0));
+  const d = $("#dlg");
+  d.innerHTML = `<h3>${esc(n.title)}</h3>
+    <p class="muted">Sent: ${esc(fmt(n.createdAt))} • Delivered: ${ev.filter(e => e.deliveredAt).length} • Opened: ${ev.filter(e => e.openedAt).length}</p>
+    <div class="tablewrap"><table><tr><th>User</th><th>Delivered</th><th>Opened</th></tr>
+    ${ev.map(e => `<tr><td>${esc(e.name || "—")}<br><span class="muted">${esc(e.email || e.uid)}</span></td>
+      <td>${esc(fmt(e.deliveredAt))}</td><td>${esc(fmt(e.openedAt))}</td></tr>`).join("") || `<tr><td colspan="3" class="muted">এখনো কারো থেকে রেকর্ড আসেনি</td></tr>`}
+    </table></div><div class="row end"><button class="ghost" id="cl">Close</button></div>`;
+  $("#cl", d).onclick = () => d.close();
+  d.showModal();
+}
+
+/* ---------- Updates: নতুন version সেট + কে পুরোনো version এ আছে ---------- */
+async function viewUpdate() {
+  const my = runId;
+  const [ps, us] = await Promise.all([
+    getDocs(query(collection(db, "presence"), orderBy("lastSeen", "desc"), limit(500))),
+    getDoc(doc(db, "settings", "appUpdate"))
+  ]);
+  const u = us.exists() ? us.data() : {};
+  const latest = Number(u.latestVersionCode) || 0;
+  const rows = ps.docs.map(d => ({ id: d.id, ...d.data() }));
+  const old = rows.filter(r => (r.versionCode || 0) < latest);
+  if (my !== runId) return;
+  $("#view").innerHTML = `
+    <div class="bar"><h2>App Update</h2></div>
+    <div class="card" style="max-width:600px">
+      <p class="muted">GitHub Actions এর run number-ই version code (প্রতি build এ নিজে বাড়ে)। নতুন APK build হলে এখানে সেই code + APK এর সরাসরি download link দিন — user এর app খুললে "Update" পপআপ আসবে।</p>
+      <form id="updForm">
+        <div class="row"><div><label>Latest version code</label><input name="code" type="number" required value="${esc(u.latestVersionCode ?? "")}"></div>
+        <div><label>Latest version name</label><input name="vname" value="${esc(u.latestVersionName ?? "")}" placeholder="1.0.25"></div></div>
+        <label>APK download link (direct URL)</label><input name="url" type="url" required value="${esc(u.apkUrl ?? "")}">
+        <label>Update notes</label><textarea name="notes" rows="3">${esc(u.notes ?? "")}</textarea>
+        <label>Minimum version code (এর নিচের version এ জোর করে update — 0 হলে optional)</label>
+        <input name="min" type="number" value="${esc(u.minVersionCode ?? 0)}">
+        <div class="row end"><button class="primary">Save update info</button></div>
+      </form>
+    </div>
+    <div class="counts" style="margin-top:22px"><span class="tag">Total users: ${rows.length}</span>
+      <span class="tag off">পুরোনো version: ${old.length}</span><span class="tag on">Latest: ${rows.length - old.length}</span></div>
+    <div class="tablewrap"><table><tr><th>User</th><th>Version</th><th>Device</th><th>Last seen</th><th></th></tr>
+    ${rows.map(r => `<tr><td>${esc(r.name || "—")}<br><span class="muted">${esc(r.email || r.id)}</span></td>
+      <td>${esc(r.versionName || "—")} <span class="muted">(${esc(r.versionCode ?? "?")})</span></td>
+      <td class="muted">${esc(r.device || "")}</td><td class="muted">${esc(fmt(r.lastSeen))}</td>
+      <td>${(r.versionCode || 0) < latest ? '<span class="tag off">Old</span>' : '<span class="tag on">OK</span>'}</td></tr>`).join("")
+      || `<tr><td colspan="5" class="muted">এখনো কোনো ডেটা নেই (user রা নতুন app খুললে আসবে)</td></tr>`}</table></div>`;
+  $("#updForm").onsubmit = async e => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    try {
+      await setDoc(doc(db, "settings", "appUpdate"), {
+        latestVersionCode: Number(f.get("code")), latestVersionName: f.get("vname").trim(),
+        apkUrl: f.get("url").trim(), notes: f.get("notes").trim(),
+        minVersionCode: Number(f.get("min")) || 0, updatedAt: serverTimestamp()
+      });
+      toast("Update info saved"); viewUpdate();
+    } catch (err) { fail(err); }
+  };
+}
+
+/* ---------- Live: এখন কে online আর কী শুনছে (realtime) ---------- */
+async function viewLive() {
+  const my = runId;
+  if (my !== runId) return;
+  $("#view").innerHTML = `<div class="bar"><h2>Live now <span id="liveN" class="tag on">0</span></h2>
+    <span class="muted">realtime • ২ মিনিটের মধ্যে active থাকলে online</span></div>
+    <div class="tablewrap"><table><tr><th>User</th><th>এখন শুনছে</th><th>Version</th><th>Device</th><th>Last seen</th></tr><tbody id="liveBody"></tbody></table></div>`;
+  let rows = [];
+  const draw = () => {
+    const now = Date.now();
+    const on = rows.filter(r => r.online && r.lastSeen?.toMillis && now - r.lastSeen.toMillis() < 120000);
+    const b = $("#liveBody"); if (!b) return;
+    $("#liveN").textContent = on.length;
+    b.innerHTML = on.map(r => `<tr><td>${r.photo ? `<img class="ava" src="${esc(r.photo)}" alt="" referrerpolicy="no-referrer">` : ""}${esc(r.name || "—")}<br><span class="muted">${esc(r.email || r.id)}</span></td>
+      <td>${r.nowPlaying ? "🎵 " + esc(r.nowPlaying) : '<span class="muted">—</span>'}</td>
+      <td>${esc(r.versionName || "—")} <span class="muted">(${esc(r.versionCode ?? "?")})</span></td>
+      <td class="muted">${esc(r.device || "")}</td><td class="muted">${esc(fmt(r.lastSeen))}</td></tr>`).join("")
+      || `<tr><td colspan="5" class="muted">এখন কেউ online নেই</td></tr>`;
+  };
+  const unsub = onSnapshot(query(collection(db, "presence"), orderBy("lastSeen", "desc"), limit(200)), snap => {
+    rows = snap.docs.map(d => ({ id: d.id, ...d.data() })); draw();
+  }, fail);
+  const t = setInterval(draw, 15000);
+  unsubAcks = () => { unsub(); clearInterval(t); };
 }
