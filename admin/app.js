@@ -79,6 +79,38 @@ const ALIAS = { online: "live", updates: "update", notices: "notice", notify: "n
 let runId = 0;
 const cache = {};
 
+/* ---------- Realtime: যে পেজে আছেন তার ডেটা বদলালেই নিজে নিজে আপডেট (refresh লাগবে না) ---------- */
+const WATCH = {
+  dashboard: () => [collection(db, "videos"), collection(db, "users"), collection(db, "categories"), collection(db, "notices")],
+  videos: () => [collection(db, "videos"), collection(db, "categories")],
+  categories: () => [collection(db, "categories"), collection(db, "videos")],
+  notice: () => [collection(db, "notices")],
+  notification: () => [query(collection(db, "notification_log"), orderBy("createdAt", "desc"), limit(30))],
+  activity: () => [query(collection(db, "sessions"), orderBy("startedAt", "desc"), limit(5)), query(collection(db, "play_logs"), orderBy("startedAt", "desc"), limit(5))],
+  update: () => [query(collection(db, "presence"), orderBy("lastSeen", "desc"), limit(50))]
+};
+let watchUnsubs = [], watchTimer = null;
+function stopWatch() { watchUnsubs.forEach(u => u()); watchUnsubs = []; clearTimeout(watchTimer); }
+function startWatch(tab) {
+  stopWatch();
+  const mk = WATCH[tab]; if (!mk) return;
+  mk().forEach(src => {
+    let first = true;
+    watchUnsubs.push(onSnapshot(src, () => {
+      if (first) { first = false; return; }           // শুরুর snapshot বাদ
+      clearTimeout(watchTimer);
+      watchTimer = setTimeout(() => {
+        const a = document.activeElement;
+        // কেউ ফর্মে টাইপ করছে বা dialog খোলা থাকলে ডিস্টার্ব করব না
+        if (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) && $("#view").contains(a)) return;
+        if (document.querySelector("dialog[open]")) return;
+        const my = runId;
+        PAGES[tab]().then(() => { if (my === runId) cache[tab] = $("#view").innerHTML; }).catch(() => {});
+      }, 500);
+    }, () => {}));
+  });
+}
+
 function pageFromUrl() {
   const q = location.search.replace(/^\?=?/, "");
   const p = new URLSearchParams(q);
@@ -102,10 +134,12 @@ function go(tab, push = true) {
   if (cache[tab]) { view.innerHTML = cache[tab]; view.classList.add("stale"); }
   else { view.innerHTML = SKELETON; view.classList.add("stale"); }
   window.scrollTo(0, 0);
+  stopWatch();
   PAGES[tab]().then(() => {
     if (my !== runId) return;
     view.classList.remove("stale");
     cache[tab] = view.innerHTML;
+    startWatch(tab);
   }).catch(e => { if (my === runId) { view.classList.remove("stale"); fail(e); } });
 }
 window.addEventListener("popstate", () => { if (!$('[data-screen="app"]').hidden) go(pageFromUrl(), false); });
