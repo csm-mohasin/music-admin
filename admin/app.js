@@ -4,7 +4,7 @@ import {
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 import {
   getFirestore, collection, doc, getDoc, setDoc, getDocs, addDoc, updateDoc, deleteDoc,
-  query, where, orderBy, limit, writeBatch, serverTimestamp, getCountFromServer, onSnapshot
+  query, where, orderBy, limit, writeBatch, serverTimestamp, Timestamp, getCountFromServer, onSnapshot, deleteField
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 import { CFG } from "./config.js";
 
@@ -81,7 +81,7 @@ const cache = {};
 
 /* ---------- Realtime: যে পেজে আছেন তার ডেটা বদলালেই নিজে নিজে আপডেট (refresh লাগবে না) ---------- */
 const WATCH = {
-  dashboard: () => [collection(db, "videos"), collection(db, "users"), collection(db, "categories"), collection(db, "notices")],
+  dashboard: () => [collection(db, "videos"), collection(db, "users"), query(collection(db, "presence"), orderBy("lastSeen", "desc"), limit(1)), query(collection(db, "play_logs"), orderBy("startedAt", "desc"), limit(1))],
   videos: () => [collection(db, "videos"), collection(db, "categories")],
   categories: () => [collection(db, "categories"), collection(db, "videos")],
   notice: () => [collection(db, "notices")],
@@ -124,6 +124,7 @@ const SKELETON = `<div class="skel"><div class="sk h"></div><div class="sk"></di
 function go(tab, push = true) {
   tab = ALIAS[tab] || tab;
   if (!PAGES[tab]) tab = "dashboard";
+  document.querySelector(".side")?.classList.remove("open");
   unsubAcks?.(); unsubAcks = null;
   if (push && pageFromUrl() !== tab) history.pushState(null, "", "?" + tab);
   document.querySelectorAll("#nav [data-tab]").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
@@ -167,16 +168,55 @@ async function delDoc(col, id, msg, refresh) {
 /* ---------- dashboard ---------- */
 async function viewDashboard() {
   const my = runId;
-  const c = q => getCountFromServer(q).then(s => s.data().count);
+  const c = q => getCountFromServer(q).then(x => x.data().count).catch(() => 0);
   const V = collection(db, "videos");
-  const [tv, tc, tu, pv, tr] = await Promise.all([
-    c(V), c(collection(db, "categories")), c(collection(db, "users")),
-    c(query(V, where("isPublished", "==", true))),
-    c(query(V, where("isTrending", "==", true)))
+  const day0 = new Date(); day0.setHours(0, 0, 0, 0);
+  const since = Timestamp.fromDate(day0);
+  const [tv, pv, tr, tc, tu, playsToday, sessToday, pres, plays, sess] = await Promise.all([
+    c(V), c(query(V, where("isPublished", "==", true))), c(query(V, where("isTrending", "==", true))),
+    c(collection(db, "categories")), c(collection(db, "users")),
+    c(query(collection(db, "play_logs"), where("startedAt", ">=", since))),
+    c(query(collection(db, "sessions"), where("startedAt", ">=", since))),
+    getDocs(query(collection(db, "presence"), orderBy("lastSeen", "desc"), limit(100))).catch(() => null),
+    getDocs(query(collection(db, "play_logs"), orderBy("startedAt", "desc"), limit(300))).catch(() => null),
+    getDocs(query(collection(db, "sessions"), orderBy("startedAt", "desc"), limit(6))).catch(() => null)
   ]);
-  const items = [["Total Videos", tv], ["Total Categories", tc], ["Total Users", tu], ["Published Videos", pv], ["Trending Videos", tr]];
+  const now = Date.now();
+  const online = pres ? pres.docs.map(d => d.data()).filter(p => p.online && p.lastSeen?.toMillis && now - p.lastSeen.toMillis() < 120000) : [];
+  const pl = plays ? plays.docs.map(d => d.data()) : [];
+  const top = {};
+  pl.forEach(p => { const k = p.title || p.videoId; top[k] = (top[k] || { n: 0, ms: 0 }); top[k].n++; top[k].ms += p.listenedMs || 0; });
+  const topList = Object.entries(top).sort((a, b) => b[1].n - a[1].n).slice(0, 6);
+  const maxN = topList[0]?.[1].n || 1;
+  const hr = new Date().getHours();
+  const greet = hr < 12 ? "Good morning" : hr < 17 ? "Good afternoon" : "Good evening";
+  const who = (auth.currentUser?.displayName || "Admin").split(" ")[0];
+  const cards = [
+    ["🟢", "Online now", online.length, "live"], ["▶", "Plays today", playsToday, ""],
+    ["📱", "App opens today", sessToday, ""], ["👥", "Total users", tu, ""],
+    ["🎬", "Videos", tv, `${pv} published`], ["🔥", "Trending", tr, ""], ["☰", "Categories", tc, ""]
+  ];
   if (my !== runId) return;
-  $("#view").innerHTML = `<div class="stats">${items.map(([k, v]) => `<div class="stat"><b>${v}</b><span>${k}</span></div>`).join("")}</div>`;
+  $("#view").innerHTML = `
+    <section class="hero"><div><small>${esc(new Date().toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" }))}</small>
+      <h2>${greet}, ${esc(who)} 👋</h2><p class="muted">আপনার CSM Music Library এর আজকের অবস্থা</p></div>
+      <div class="qa"><a href="?videos" data-tab="videos">+ Video</a><a href="?notice" data-tab="notice">Notice</a><a href="?notification" data-tab="notification">Notify</a><a href="?chat" data-tab="chat">Chat</a></div></section>
+    <div class="stats">${cards.map(([i, k, v, sub]) => `<div class="stat"><em>${i}</em><b>${v}</b><span>${k}</span>${sub ? `<small class="${sub === "live" ? "livepulse" : ""}">${sub === "live" ? "● live" : esc(sub)}</small>` : ""}</div>`).join("")}</div>
+    <div class="grid2">
+      <div class="panel"><h3>🏆 Top songs <small class="muted">(সর্বশেষ ${pl.length} play)</small></h3>
+        ${topList.map(([k, v], i) => `<div class="brow"><span class="rk">${i + 1}</span><div class="bn"><div class="bt">${esc(k)}</div>
+          <div class="bb"><i style="width:${Math.max(6, v.n / maxN * 100)}%"></i></div></div><b>${v.n}</b></div>`).join("") || '<p class="muted">এখনো কোনো play নেই</p>'}
+      </div>
+      <div class="panel"><h3>🟢 Online এখন</h3>
+        ${online.slice(0, 8).map(p => `<div class="prow"><span class="dot"></span><div><b>${esc(p.name || p.email || "—")}</b><br><span class="muted">${p.nowPlaying ? "🎵 " + esc(p.nowPlaying) : "app এ আছে"}</span></div></div>`).join("") || '<p class="muted">এখন কেউ online নেই</p>'}
+      </div>
+      <div class="panel"><h3>🎧 সর্বশেষ play</h3>
+        ${pl.slice(0, 7).map(p => `<div class="prow"><div><b>${esc(p.title || p.videoId)}</b><br><span class="muted">${esc(p.name || p.email || "")} • ${esc(fmt(p.startedAt))} • ${dur(p.listenedMs)}</span></div></div>`).join("") || '<p class="muted">—</p>'}
+      </div>
+      <div class="panel"><h3>📱 সর্বশেষ app open</h3>
+        ${sess ? sess.docs.map(d => d.data()).map(x => `<div class="prow"><div><b>${esc(x.name || x.email || "—")}</b><br><span class="muted">${esc(fmt(x.startedAt))} • ${dur(x.activeMs)} • ${esc(x.versionName || "")}</span></div></div>`).join("") || '<p class="muted">—</p>' : '<p class="muted">—</p>'}
+      </div>
+    </div>`;
 }
 
 /* ---------- categories ---------- */
@@ -256,14 +296,17 @@ async function sendPush(target, title, body, auto = false, extra = {}) {
     throw new Error("notifyWorkerUrl config.js তে সেট নেই — push-notify-worker/README.md অনুযায়ী Worker deploy করে GitHub Secret NOTIFY_WORKER_URL বসান");
   }
   const idToken = await auth.currentUser.getIdToken();
+  const { chat, ...ex } = extra;                              // chat=true: chat এর আড়ালের alert (লগে যায় না)
+  extra = ex;
   const logRef = doc(collection(db, "notification_log"));   // id আগেই — app এই id দিয়ে delivered/opened লেখে
   const r = await fetch(CFG.notifyWorkerUrl, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ idToken, target, title, body, nid: logRef.id, ...extra })
+    body: JSON.stringify({ idToken, target, title, body, nid: (chat ? "chat_" : "") + logRef.id, ...extra })
   });
   const j = await r.json().catch(() => ({}));
   if (!r.ok || j.error) throw new Error(j.error || "Notification পাঠানো যায়নি");
+  if (chat) return;
   await setDoc(logRef, {
     title, body, target, auto, videoId: extra.videoId || null, createdAt: serverTimestamp(), createdBy: auth.currentUser.uid
   }).catch(() => {});
@@ -693,28 +736,39 @@ async function viewLive() {
   unsubAcks = () => { unsub(); clearInterval(t); };
 }
 
-/* ---------- Chat (প্রাইভেট): access দেওয়া + realtime কথোপকথন ---------- */
+/* ---------- Chat (প্রাইভেট): access + realtime কথোপকথন ---------- */
+const REACTS = ["❤️", "😂", "😮", "😢", "👍", "🙏"];
 async function viewChat() {
   const my = runId;
-  const [us, acc] = await Promise.all([getDocs(collection(db, "users")), getDocs(collection(db, "chat_access"))]);
+  const [us, acc, vs] = await Promise.all([
+    getDocs(collection(db, "users")), getDocs(collection(db, "chat_access")),
+    getDocs(query(collection(db, "videos"), orderBy("createdAt", "desc"), limit(200)))
+  ]);
   const users = us.docs.map(d => ({ uid: d.id, ...d.data() }))
     .sort((a, b) => (a.name || a.email || "").localeCompare(b.name || b.email || ""));
+  const vids = vs.docs.map(d => ({ id: d.id, ...d.data() }));
   const allowed = new Set(acc.docs.filter(d => d.data().enabled).map(d => d.id));
   const nm = u => u.name || u.email || u.uid;
   if (my !== runId) return;
   $("#view").innerHTML = `
     <div class="bar"><h2>Private Chat</h2></div>
     <div class="card" style="max-width:640px">
-      <p class="muted">যাকে access দেবেন শুধু তার app এ Notice এর পাশে ✉ বাটন আসবে। অন্য কেউ দেখবে না। কোনো push notification যায় না — নতুন মেসেজ এলে app এ লাল ডট দেখায়।</p>
+      <p class="muted">যাকে access দেবেন শুধু তার app এ Notice এর পাশে ✉ বাটন আসবে। নতুন message এ তার ফোনে "নতুন গান" এর মতো দেখতে নোটিফিকেশন যায় (পাখির ডাক সহ), চাপলে শুধু app খোলে।</p>
       <div class="row"><select id="chatAcc" style="flex:1">${users.map(u => `<option value="${esc(u.uid)}">${esc(nm(u))}${allowed.has(u.uid) ? " ✓" : ""}</option>`).join("")}</select>
         <button class="primary" id="chatOn">Access দিন</button><button class="ghost" id="chatOff">বন্ধ করুন</button></div>
     </div>
-    <div class="bar" style="margin-top:22px"><h2>Conversation</h2>
+    <div class="bar" style="margin-top:22px"><h2>Conversation <small id="chatStatus" class="muted" style="font-size:13px"></small></h2>
       <select id="chatUser" style="max-width:280px">${users.filter(u => allowed.has(u.uid)).map(u => `<option value="${esc(u.uid)}">${esc(nm(u))}</option>`).join("") || '<option value="">— কাউকে access দেওয়া হয়নি —</option>'}</select></div>
     <div class="card" style="padding:0">
-      <div id="chatBox" style="height:48vh;overflow:auto;padding:14px;display:flex;flex-direction:column;gap:6px"></div>
+      <div id="chatBox" style="height:50vh;overflow:auto;padding:14px;display:flex;flex-direction:column;gap:8px"></div>
+      <div id="replyBar" style="display:none;padding:6px 12px;border-top:1px solid var(--line);font-size:12px" class="muted"></div>
       <form id="chatForm" class="row" style="padding:10px;border-top:1px solid var(--line)">
         <input name="t" autocomplete="off" placeholder="Message লিখুন…" style="flex:1"><button class="primary">Send</button></form>
+      <div class="row" style="padding:0 10px 10px;align-items:center;gap:8px">
+        <select id="songPick" style="flex:1;max-width:360px"><option value="">🎵 গান শেয়ার করুন…</option>${vids.map(v => `<option value="${esc(v.id)}">${esc(v.title)}</option>`).join("")}</select>
+        <button class="ghost sm" id="songSend" type="button">Share</button>
+        <label class="muted" style="white-space:nowrap"><input type="checkbox" id="chatNotif" checked> 🔔 Notification</label>
+      </div>
     </div>`;
 
   const setAcc = async on => {
@@ -725,38 +779,130 @@ async function viewChat() {
   $("#chatOn").onclick = () => setAcc(true);
   $("#chatOff").onclick = () => setAcc(false);
 
-  let unsub = null;
+  let unsub = null, unState = null, unPres = null, hb = null, curUid = "", replyTo = null, msgs = {};
+  let typingAt = 0;
+  const stopAll = () => { unsub?.(); unState?.(); unPres?.(); clearInterval(hb); };
+  const fmtT = ts => ts?.toDate ? ts.toDate().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "";
+  const msgRef = id => doc(db, "chats", curUid, "messages", id);
+
+  const bubble = (id, m) => {
+    const mine = m.from === "admin";
+    const tick = !mine ? "" : m.readAt ? '<span style="color:#4fc3f7">✓✓</span>' : m.deliveredAt ? "✓✓" : "✓";
+    const info = mine ? `${tick}${m.readAt ? " Read " + esc(fmt(m.readAt)) : m.deliveredAt ? " Delivered " + esc(fmt(m.deliveredAt)) : " Sent"}` : "";
+    let body;
+    if (m.deleted) body = '<i style="opacity:.7">🚫 এই message মুছে ফেলা হয়েছে</i>';
+    else if (m.song) body = `<div style="display:flex;gap:10px;align-items:center"><img src="${esc(m.song.thumb || "")}" style="width:96px;border-radius:8px;aspect-ratio:16/9;object-fit:cover" alt=""><b>${esc(m.song.title)}</b></div>`;
+    else body = `<div style="white-space:pre-wrap;word-break:break-word">${esc(m.text)}</div>`;
+    const quote = m.replyTo ? `<div style="background:#0004;border-radius:8px;padding:6px 8px;margin-bottom:6px;font-size:12px"><b>${m.replyTo.from === "admin" ? "আপনি" : "সে"}</b><br>${esc(m.replyTo.text || "")}</div>` : "";
+    const rx = m.reactions && Object.values(m.reactions).length ? `<div style="margin-top:3px;font-size:14px">${Object.values(m.reactions).map(esc).join(" ")}</div>` : "";
+    const acts = m.deleted ? "" : `<div class="cacts" style="font-size:11px;opacity:.7;margin-top:3px;display:flex;gap:10px;flex-wrap:wrap">
+      <a href="#" data-ca="reply" data-id="${id}">↩ Reply</a>
+      ${REACTS.map(e => `<a href="#" data-ca="react" data-e="${e}" data-id="${id}">${e}</a>`).join("")}
+      ${mine && !m.song ? `<a href="#" data-ca="edit" data-id="${id}">✎ Edit</a>` : ""}
+      ${mine ? `<a href="#" data-ca="del" data-id="${id}">🗑 Delete</a>` : ""}</div>`;
+    return `<div style="align-self:${mine ? "flex-end" : "flex-start"};max-width:80%;background:${mine ? "#ff003ccc" : "#1e1e26"};padding:8px 12px;border-radius:14px">
+      ${quote}${body}${rx}<div style="font-size:10px;opacity:.75;text-align:right">${esc(fmtT(m.createdAt))}${m.edited && !m.deleted ? " • edited" : ""} ${info}</div>${acts}</div>`;
+  };
+
   const open = uid => {
-    unsub?.(); unsub = null;
-    const box = $("#chatBox"); if (!uid) { box.innerHTML = ""; return; }
-    const col = collection(db, "chats", uid, "messages");
-    unsub = onSnapshot(query(col, orderBy("createdAt", "asc"), limit(300)), snap => {
-      const stick = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
-      box.innerHTML = snap.docs.map(d => {
-        const m = d.data(), mine = m.from === "admin";
-        const t = m.createdAt?.toDate ? m.createdAt.toDate().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "";
-        const tick = !mine ? "" : m.readAt ? '<span style="color:#4fc3f7">✓✓</span>' : m.deliveredAt ? "✓✓" : "✓";
-        const info = mine ? `${tick}${m.readAt ? " Read " + esc(fmt(m.readAt)) : m.deliveredAt ? " Delivered " + esc(fmt(m.deliveredAt)) : " Sent"}` : "";
-        return `<div style="align-self:${mine ? "flex-end" : "flex-start"};max-width:78%;background:${mine ? "#ff003ccc" : "#1e1e26"};padding:8px 12px;border-radius:14px">
-          <div style="white-space:pre-wrap;word-break:break-word">${esc(m.text)}</div>
-          <div style="font-size:10px;opacity:.75;text-align:right">${esc(t)} ${info}</div></div>`;
-      }).join("") || '<div class="muted">এখনো কোনো message নেই</div>';
+    stopAll(); curUid = uid; replyTo = null; $("#replyBar").style.display = "none"; msgs = {};
+    const box = $("#chatBox"); $("#chatStatus").textContent = "";
+    if (!uid) { box.innerHTML = ""; return; }
+    unsub = onSnapshot(query(collection(db, "chats", uid, "messages"), orderBy("createdAt", "asc"), limit(300)), snap => {
+      const stick = box.scrollHeight - box.scrollTop - box.clientHeight < 100;
+      msgs = {}; snap.docs.forEach(d => { msgs[d.id] = d.data(); });
+      box.innerHTML = snap.docs.map(d => bubble(d.id, d.data())).join("") || '<div class="muted">এখনো কোনো message নেই</div>';
       if (stick) box.scrollTop = box.scrollHeight;
-      // user এর মেসেজ admin দেখছে → delivered + read
       snap.docs.forEach(d => { const m = d.data();
         if (m.from === "user" && !m.readAt) updateDoc(d.ref, { readAt: serverTimestamp(), ...(m.deliveredAt ? {} : { deliveredAt: serverTimestamp() }) }).catch(() => {});
       });
     }, fail);
+    // typing + online/last seen
+    let userTyping = 0, pres = null;
+    const paint = () => {
+      const t = Date.now() - userTyping < 4500;
+      const on = pres && pres.online && pres.lastSeen?.toMillis && Date.now() - pres.lastSeen.toMillis() < 120000;
+      $("#chatStatus").textContent = t ? "• লিখছে…" : on ? "• online" : pres?.lastSeen ? "• last seen " + fmt(pres.lastSeen) : "";
+    };
+    unState = onSnapshot(doc(db, "chats", uid), d => { userTyping = d.data()?.userTyping?.toMillis?.() || 0; paint(); });
+    unPres = onSnapshot(doc(db, "presence", uid), d => { pres = d.data(); paint(); });
+    const beat = () => { setDoc(doc(db, "chats", uid), { adminSeen: serverTimestamp() }, { merge: true }).catch(() => {}); paint(); };
+    beat(); hb = setInterval(beat, 20000);
   };
+
   $("#chatUser").onchange = e => open(e.target.value);
+  $("#chatForm").t.oninput = () => {
+    if (!curUid || Date.now() - typingAt < 2000) return;
+    typingAt = Date.now();
+    setDoc(doc(db, "chats", curUid), { adminTyping: serverTimestamp() }, { merge: true }).catch(() => {});
+  };
+
+  const setReply = id => {
+    const m = msgs[id]; if (!m) return;
+    replyTo = { id, text: m.deleted ? "মুছে ফেলা message" : m.song ? "🎵 " + m.song.title : String(m.text || "").slice(0, 80), from: m.from };
+    const rb = $("#replyBar"); rb.style.display = "block";
+    rb.innerHTML = `↩ ${m.from === "admin" ? "নিজের" : "তার"} message: ${esc(replyTo.text)} <a href="#" data-ca="cancel">✕</a>`;
+    $("#chatForm").t.focus();
+  };
+
+  // গোপন নোটিফিকেশন: দেখতে সাধারণ "নতুন গান" এর মতো (template + সর্বশেষ গান), শব্দ পাখির ডাক, চাপলে শুধু app খোলে
+  const pingUser = async () => {
+    if (!$("#chatNotif").checked || !curUid) return;
+    try {
+      const t = await loadTemplate();
+      const latest = vids[0];
+      const vars = { name: latest?.title || "New Song", time: nowText() };
+      await sendPush(curUid, fillTpl(t.title, vars), fillTpl(t.body, vars), true,
+        { chat: true, button: t.button || "Open", ...(latest ? { image: notifyImage(latest.thumbnailUrl) } : {}) });
+    } catch (e) { console.warn("chat ping failed", e); }
+  };
+
+  const post = async data => {
+    await addDoc(collection(db, "chats", curUid, "messages"), {
+      from: "admin", createdAt: serverTimestamp(), ...data, ...(replyTo ? { replyTo } : {})
+    });
+    replyTo = null; $("#replyBar").style.display = "none";
+    pingUser();
+  };
+
   $("#chatForm").onsubmit = async e => {
     e.preventDefault();
-    const uid = $("#chatUser").value, t = new FormData(e.target).get("t").trim();
-    if (!uid || !t) return;
+    const t = new FormData(e.target).get("t").trim();
+    if (!curUid || !t) return;
     e.target.reset();
-    try { await addDoc(collection(db, "chats", uid, "messages"), { from: "admin", text: t, createdAt: serverTimestamp() }); }
+    try { await post({ text: t }); } catch (err) { fail(err); }
+  };
+  $("#songSend").onclick = async () => {
+    const id = $("#songPick").value, v = vids.find(x => x.id === id);
+    if (!curUid || !v) return;
+    try { await post({ text: "🎵 " + v.title, song: { id: v.id, title: v.title, thumb: v.thumbnailUrl || "" } }); $("#songPick").value = ""; }
     catch (err) { fail(err); }
   };
+
+  $("#view").onclick = async e => {
+    const a = e.target.closest("[data-ca]"); if (!a) return;
+    e.preventDefault();
+    const id = a.dataset.id, act = a.dataset.ca;
+    try {
+      if (act === "cancel") { replyTo = null; $("#replyBar").style.display = "none"; }
+      else if (act === "reply") setReply(id);
+      else if (act === "react") {
+        const cur = msgs[id]?.reactions?.admin;
+        await updateDoc(msgRef(id), { "reactions.admin": cur === a.dataset.e ? deleteField() : a.dataset.e });
+      }
+      else if (act === "edit") {
+        const nt = prompt("Message edit করুন", msgs[id]?.text || ""); if (nt && nt.trim()) await updateDoc(msgRef(id), { text: nt.trim(), edited: true });
+      }
+      else if (act === "del") { if (confirm("সবার জন্য মুছে ফেলবেন?")) await updateDoc(msgRef(id), { text: "", deleted: true }); }
+    } catch (err) { fail(err); }
+  };
+
   open($("#chatUser").value);
-  unsubAcks = () => unsub?.();
+  unsubAcks = () => { stopAll(); $("#view").onclick = null; };
 }
+
+document.addEventListener("click", e => {
+  const m = e.target.closest("[data-menu]");
+  if (m) document.querySelector(".side")?.classList.toggle("open");
+  else if (e.target.classList.contains("scrim")) document.querySelector(".side")?.classList.remove("open");
+});
