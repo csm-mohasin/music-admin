@@ -73,7 +73,7 @@ document.addEventListener("click", e => {
 /* ---------- Router: ?dashboard  ?videos  ?categories  ?notice  ?notification  ?activity ---------- */
 const PAGES = {
   dashboard: viewDashboard, videos: viewVideos, categories: viewCategories,
-  notice: viewNotices, notification: viewNotify, live: viewLive, activity: viewActivity, update: viewUpdate
+  notice: viewNotices, notification: viewNotify, live: viewLive, chat: viewChat, activity: viewActivity, update: viewUpdate
 };
 const ALIAS = { online: "live", updates: "update", notices: "notice", notify: "notification", notifications: "notification", home: "dashboard", category: "categories", video: "videos" };
 let runId = 0;
@@ -657,4 +657,72 @@ async function viewLive() {
   }, fail);
   const t = setInterval(draw, 15000);
   unsubAcks = () => { unsub(); clearInterval(t); };
+}
+
+/* ---------- Chat (প্রাইভেট): access দেওয়া + realtime কথোপকথন ---------- */
+async function viewChat() {
+  const my = runId;
+  const [us, acc] = await Promise.all([getDocs(collection(db, "users")), getDocs(collection(db, "chat_access"))]);
+  const users = us.docs.map(d => ({ uid: d.id, ...d.data() }))
+    .sort((a, b) => (a.name || a.email || "").localeCompare(b.name || b.email || ""));
+  const allowed = new Set(acc.docs.filter(d => d.data().enabled).map(d => d.id));
+  const nm = u => u.name || u.email || u.uid;
+  if (my !== runId) return;
+  $("#view").innerHTML = `
+    <div class="bar"><h2>Private Chat</h2></div>
+    <div class="card" style="max-width:640px">
+      <p class="muted">যাকে access দেবেন শুধু তার app এ Notice এর পাশে ✉ বাটন আসবে। অন্য কেউ দেখবে না। কোনো push notification যায় না — নতুন মেসেজ এলে app এ লাল ডট দেখায়।</p>
+      <div class="row"><select id="chatAcc" style="flex:1">${users.map(u => `<option value="${esc(u.uid)}">${esc(nm(u))}${allowed.has(u.uid) ? " ✓" : ""}</option>`).join("")}</select>
+        <button class="primary" id="chatOn">Access দিন</button><button class="ghost" id="chatOff">বন্ধ করুন</button></div>
+    </div>
+    <div class="bar" style="margin-top:22px"><h2>Conversation</h2>
+      <select id="chatUser" style="max-width:280px">${users.filter(u => allowed.has(u.uid)).map(u => `<option value="${esc(u.uid)}">${esc(nm(u))}</option>`).join("") || '<option value="">— কাউকে access দেওয়া হয়নি —</option>'}</select></div>
+    <div class="card" style="padding:0">
+      <div id="chatBox" style="height:48vh;overflow:auto;padding:14px;display:flex;flex-direction:column;gap:6px"></div>
+      <form id="chatForm" class="row" style="padding:10px;border-top:1px solid var(--line)">
+        <input name="t" autocomplete="off" placeholder="Message লিখুন…" style="flex:1"><button class="primary">Send</button></form>
+    </div>`;
+
+  const setAcc = async on => {
+    const uid = $("#chatAcc").value; if (!uid) return;
+    try { await setDoc(doc(db, "chat_access", uid), { enabled: on, updatedAt: serverTimestamp() }); toast(on ? "Access দেওয়া হয়েছে" : "Access বন্ধ"); viewChat(); }
+    catch (e) { fail(e); }
+  };
+  $("#chatOn").onclick = () => setAcc(true);
+  $("#chatOff").onclick = () => setAcc(false);
+
+  let unsub = null;
+  const open = uid => {
+    unsub?.(); unsub = null;
+    const box = $("#chatBox"); if (!uid) { box.innerHTML = ""; return; }
+    const col = collection(db, "chats", uid, "messages");
+    unsub = onSnapshot(query(col, orderBy("createdAt", "asc"), limit(300)), snap => {
+      const stick = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+      box.innerHTML = snap.docs.map(d => {
+        const m = d.data(), mine = m.from === "admin";
+        const t = m.createdAt?.toDate ? m.createdAt.toDate().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "";
+        const tick = !mine ? "" : m.readAt ? '<span style="color:#4fc3f7">✓✓</span>' : m.deliveredAt ? "✓✓" : "✓";
+        const info = mine ? `${tick}${m.readAt ? " Read " + esc(fmt(m.readAt)) : m.deliveredAt ? " Delivered " + esc(fmt(m.deliveredAt)) : " Sent"}` : "";
+        return `<div style="align-self:${mine ? "flex-end" : "flex-start"};max-width:78%;background:${mine ? "#ff003ccc" : "#1e1e26"};padding:8px 12px;border-radius:14px">
+          <div style="white-space:pre-wrap;word-break:break-word">${esc(m.text)}</div>
+          <div style="font-size:10px;opacity:.75;text-align:right">${esc(t)} ${info}</div></div>`;
+      }).join("") || '<div class="muted">এখনো কোনো message নেই</div>';
+      if (stick) box.scrollTop = box.scrollHeight;
+      // user এর মেসেজ admin দেখছে → delivered + read
+      snap.docs.forEach(d => { const m = d.data();
+        if (m.from === "user" && !m.readAt) updateDoc(d.ref, { readAt: serverTimestamp(), ...(m.deliveredAt ? {} : { deliveredAt: serverTimestamp() }) }).catch(() => {});
+      });
+    }, fail);
+  };
+  $("#chatUser").onchange = e => open(e.target.value);
+  $("#chatForm").onsubmit = async e => {
+    e.preventDefault();
+    const uid = $("#chatUser").value, t = new FormData(e.target).get("t").trim();
+    if (!uid || !t) return;
+    e.target.reset();
+    try { await addDoc(collection(db, "chats", uid, "messages"), { from: "admin", text: t, createdAt: serverTimestamp() }); }
+    catch (err) { fail(err); }
+  };
+  open($("#chatUser").value);
+  unsubAcks = () => unsub?.();
 }
